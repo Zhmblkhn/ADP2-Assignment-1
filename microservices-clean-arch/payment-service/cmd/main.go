@@ -24,10 +24,15 @@ func main() {
 
 	paymentRepo := postgresrepo.NewPaymentRepository(pool)
 	paymentUsecase := usecase.NewPaymentUsecase(paymentRepo)
+
+	// REST API
 	handler := paymenthttp.NewHandler(paymentUsecase)
 	router := app.NewRouter(handler)
 
-	log.Printf("payment-service listening on :%s", cfg.AppPort)
+	// gRPC server запускаем параллельно
+	go runGRPCServer(cfg.GRPCPort, paymentUsecase)
+
+	log.Printf("payment-service HTTP listening on :%s", cfg.AppPort)
 	if err := router.Run(":" + cfg.AppPort); err != nil {
 		log.Fatal(err)
 	}

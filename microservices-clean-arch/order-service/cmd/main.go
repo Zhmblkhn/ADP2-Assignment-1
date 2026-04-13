@@ -24,8 +24,13 @@ func main() {
 	defer pool.Close()
 
 	orderRepo := postgresrepo.NewOrderRepository(pool)
-	paymentClient := client.NewPaymentClient(cfg.PaymentServiceURL)
-	orderUsecase := usecase.NewOrderUsecase(orderRepo, paymentClient)
+
+	paymentGateway, err := client.NewPaymentClient(cfg.PaymentGRPCAddress)
+	if err != nil {
+		log.Fatalf("create payment grpc client: %v", err)
+	}
+
+	orderUsecase := usecase.NewOrderUsecase(orderRepo, paymentGateway)
 	handler := orderhttp.NewHandler(orderUsecase)
 	router := app.NewRouter(handler)
 
