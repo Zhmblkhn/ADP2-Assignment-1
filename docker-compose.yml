@@ -1,0 +1,143 @@
+version: "3.9"
+
+# ---------------------------------------------------------------------------
+# Named volumes – data survives container restarts
+# ---------------------------------------------------------------------------
+volumes:
+  postgres_data:
+  rabbitmq_data:
+
+# ---------------------------------------------------------------------------
+# Custom bridge network so every container is reachable by its service name
+# (e.g. "rabbitmq", "postgres") as a DNS hostname.
+# ---------------------------------------------------------------------------
+networks:
+  backend:
+    driver: bridge
+
+services:
+
+  # =========================================================================
+  # PostgreSQL
+  # =========================================================================
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres          # default DB; each service creates its own
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Place *.sql init scripts here if you want automatic DB creation:
+      # - ./infra/postgres/init:/docker-entrypoint-initdb.d
+    ports:
+      - "5432:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # =========================================================================
+  # RabbitMQ  (with management UI on port 15672)
+  # =========================================================================
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_VHOST: /
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"     # AMQP protocol port (used by Go services)
+      - "15672:15672"   # Management UI  →  http://localhost:15672
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 20s
+
+  # =========================================================================
+  # Order Service
+  # =========================================================================
+  order-service:
+    build:
+      context: ./microservices-clean-arch/order-service
+      dockerfile: ../../Dockerfile          # reuse the root Dockerfile
+      args:
+        SERVICE_ENTRYPOINT: ./cmd
+    restart: unless-stopped
+    environment:
+      APP_PORT: "8080"
+      # Use the Docker network hostname "postgres" instead of "localhost".
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/order_db?sslmode=disable"
+      # gRPC address of payment-service inside the Docker network.
+      PAYMENT_GRPC_ADDRESS: "payment-service:50051"
+      ORDER_GRPC_PORT: "50052"
+    ports:
+      - "8080:8080"
+    networks:
+      - backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      payment-service:
+        condition: service_started    # payment-service exposes gRPC; no HTTP healthcheck by default
+
+  # =========================================================================
+  # Payment Service
+  # =========================================================================
+  payment-service:
+    build:
+      context: ./microservices-clean-arch/payment-service
+      dockerfile: ../../Dockerfile
+      args:
+        SERVICE_ENTRYPOINT: ./cmd
+    restart: unless-stopped
+    environment:
+      APP_PORT: "8081"
+      GRPC_PORT: "50051"
+      # Use the Docker network hostname "postgres" instead of "localhost".
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/payment_db?sslmode=disable"
+      # RabbitMQ connection string – "rabbitmq" resolves to the container above.
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+    ports:
+      - "8081:8081"
+      - "50051:50051"   # gRPC port consumed by order-service
+    networks:
+      - backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # =========================================================================
+  # Notification Service  (pure consumer, no HTTP port needed)
+  # =========================================================================
+  notification-service:
+    build:
+      context: ./microservices-clean-arch/notification-service
+      dockerfile: ../../Dockerfile
+      args:
+        SERVICE_ENTRYPOINT: ./cmd
+    restart: unless-stopped
+    environment:
+      # RabbitMQ connection string – same hostname "rabbitmq" as above.
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+    networks:
+      - backend
+    depends_on:
+      rabbitmq:
+        condition: service_healthy

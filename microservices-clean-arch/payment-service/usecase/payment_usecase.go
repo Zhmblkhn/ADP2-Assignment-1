@@ -3,7 +3,9 @@ package usecase
 import (
 	"context"
 	"errors"
+	"fmt"
 	"payment-service/domain"
+	"payment-service/messaging"
 	"payment-service/repository"
 
 	"github.com/google/uuid"
@@ -12,21 +14,26 @@ import (
 var ErrPaymentNotFound = errors.New("payment not found")
 
 type PaymentUsecase struct {
-	paymentRepo repository.PaymentRepository
+	paymentRepo    repository.PaymentRepository
+	eventPublisher messaging.EventPublisher // outbound messaging port
 }
 
-func NewPaymentUsecase(paymentRepo repository.PaymentRepository) *PaymentUsecase {
-	return &PaymentUsecase{paymentRepo: paymentRepo}
+func NewPaymentUsecase(paymentRepo repository.PaymentRepository, eventPublisher messaging.EventPublisher) *PaymentUsecase {
+	return &PaymentUsecase{
+		paymentRepo:    paymentRepo,
+		eventPublisher: eventPublisher,
+	}
 }
 
 type CreatePaymentInput struct {
-	OrderID string
-	Amount  int64
+	OrderID       string
+	Amount        int64
+	CustomerEmail string // forwarded in the domain event
 }
 
 func (u *PaymentUsecase) CreatePayment(ctx context.Context, input CreatePaymentInput) (*domain.Payment, error) {
 	status := domain.PaymentStatusAuthorized
-	if input.Amount > 100000 {
+	if input.Amount > 100_000 {
 		status = domain.PaymentStatusDeclined
 	}
 
@@ -39,8 +46,21 @@ func (u *PaymentUsecase) CreatePayment(ctx context.Context, input CreatePaymentI
 	}
 
 	if err := u.paymentRepo.Create(ctx, payment); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create payment in db: %w", err)
 	}
+
+	event := messaging.PaymentEvent{
+		OrderID:       payment.OrderID,
+		Amount:        payment.Amount,
+		CustomerEmail: input.CustomerEmail,
+		Status:        string(payment.Status),
+	}
+
+	if err := u.eventPublisher.PublishPaymentCompleted(ctx, event); err != nil {
+		fmt.Printf("[WARN] failed to publish payment event for order %s: %v\n",
+			payment.OrderID, err)
+	}
+
 	return payment, nil
 }
 
@@ -53,4 +73,12 @@ func (u *PaymentUsecase) GetPaymentByOrderID(ctx context.Context, orderID string
 		return nil, ErrPaymentNotFound
 	}
 	return payment, nil
+}
+
+func (u *PaymentUsecase) ListPayments(ctx context.Context, status string) ([]domain.Payment, error) {
+	return u.paymentRepo.ListByStatus(ctx, status)
+}
+
+func (u *PaymentUsecase) GetAllPayments(ctx context.Context) ([]domain.Payment, error) {
+	return u.paymentRepo.GetAllPayments(ctx)
 }
